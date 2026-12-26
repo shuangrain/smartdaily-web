@@ -31,6 +31,7 @@ class Announcement(Base):
     __tablename__ = "announcements"
     __table_args__ = (
         CheckConstraint("is_top IN (0, 1)"),
+        CheckConstraint("was_top IN (0, 1)"),
         CheckConstraint("already_read IN (0, 1)"),
     )
 
@@ -44,6 +45,7 @@ class Announcement(Base):
     start_date: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     end_date: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     is_top: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    was_top: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     type_id: Mapped[int | None] = mapped_column(Integer)
     type_name: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'公告'"))
     already_read: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))

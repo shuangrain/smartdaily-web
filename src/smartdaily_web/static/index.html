@@ -561,7 +561,9 @@
         const card = document.createElement("div");
         card.className = ann.is_deleted ? "card is-deleted" : "card";
         const deletedBadge = ann.is_deleted ? `<span class="badge badge-deleted">🗑️ 已回收</span>` : "";
-        const topBadge = ann.is_top ? `<span class="badge badge-top">📌 置頂</span>` : "";
+        const topBadge = ann.is_deleted
+          ? (ann.was_top ? `<span class="badge badge-top">📌 曾被置頂</span>` : "")
+          : (ann.is_top ? `<span class="badge badge-top">📌 置頂</span>` : "");
         const typeBadge = `<span class="badge badge-type">${escapeHtml(ann.type_name || "公告")}</span>`;
         const preview = escapeHtml(ann.content || "（點擊查看附件或詳細內容）");
         const dateStr = escapeHtml(ann.start_date ? ann.start_date.slice(0, 10) : ann.create_date);

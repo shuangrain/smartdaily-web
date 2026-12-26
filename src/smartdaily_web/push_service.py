@@ -188,9 +188,11 @@ class PushService:
             items = [self._reconstruct_display_item(m) for m in records]
 
             if msg_type == "announcement":
+                # Recalled announcements no longer hold a top slot; they sort
+                # by plain time (id) alongside the other non-pinned items.
                 items.sort(
                     key=lambda item: (
-                        bool(item.get("is_top")),
+                        bool(item.get("is_top")) and not item.get("is_deleted"),
                         _safe_int(item.get("id")) or 0,
                     ),
                     reverse=True,
@@ -485,6 +487,7 @@ class PushService:
                 "create_date": msg.get("discovered_at", "")[:16].replace("T", " "),
                 "start_date": "",
                 "is_top": False,
+                "was_top": bool(msg.get("was_top", False)),
                 "type_name": "公告",
                 "is_deleted": is_deleted,
             }
@@ -743,8 +746,15 @@ class PushService:
 
         combined = result_items + deleted_items
         if msg_type == "announcement":
-            top_items = [i for i in combined if i.get("is_top")]
-            non_top_items = [i for i in combined if not i.get("is_top")]
+            # Recalled announcements no longer hold a top slot; only live,
+            # active pinned announcements lead the list.
+            top_items: list[dict[str, Any]] = []
+            non_top_items: list[dict[str, Any]] = []
+            for item in combined:
+                if item.get("is_top") and not item.get("is_deleted"):
+                    top_items.append(item)
+                else:
+                    non_top_items.append(item)
             non_top_items.sort(key=lambda x: _safe_int(x.get("id")) or 0, reverse=True)
             return top_items + non_top_items
 
@@ -900,6 +910,7 @@ class PushService:
                 "attachment_count": len(attachments),
                 "attachments_cached": bool(found.get("attachments_cached", False)),
                 "is_deleted": bool(found.get("is_deleted", False)),
+                "was_top": bool(disp.get("was_top", False)),
             }
 
     def get_announcement_reminder_fallback(self, announcement_id: str) -> dict[str, Any] | None:
