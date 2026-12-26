@@ -398,8 +398,9 @@ def test_alembic_backfills_was_top_for_existing_pinned_announcements(tmp_path: P
     config.set_main_option("sqlalchemy.url", f"sqlite:///{database_file}")
     command.upgrade(config, "0003")
 
-    # A pre-upgrade database already holds a recalled, previously pinned
-    # announcement plus an active plain announcement.
+    # A pre-upgrade database already holds every is_deleted/is_top combination:
+    # a recalled pinned announcement, an active plain one, an active pinned
+    # one, and a recalled plain one.
     with sqlite3.connect(database_file) as connection:
         connection.execute(
             "INSERT INTO messages(type, external_id, discovered_at, sort_order, is_deleted) "
@@ -410,10 +411,24 @@ def test_alembic_backfills_was_top_for_existing_pinned_announcements(tmp_path: P
             "VALUES ('announcement', '102', '2026-11-10T10:01:00Z', 1, 0)"
         )
         connection.execute(
+            "INSERT INTO messages(type, external_id, discovered_at, sort_order, is_deleted) "
+            "VALUES ('announcement', '103', '2026-11-10T10:02:00Z', 2, 0)"
+        )
+        connection.execute(
+            "INSERT INTO messages(type, external_id, discovered_at, sort_order, is_deleted) "
+            "VALUES ('announcement', '104', '2026-11-10T10:03:00Z', 3, 1)"
+        )
+        connection.execute(
             "INSERT INTO announcements(message_id, title, is_top) VALUES (1, '已回收置頂公告', 1)"
         )
         connection.execute(
             "INSERT INTO announcements(message_id, title, is_top) VALUES (2, '普通公告', 0)"
+        )
+        connection.execute(
+            "INSERT INTO announcements(message_id, title, is_top) VALUES (3, '作用中置頂公告', 1)"
+        )
+        connection.execute(
+            "INSERT INTO announcements(message_id, title, is_top) VALUES (4, '已回收普通公告', 0)"
         )
 
     svc = PushService(data_dir=tmp_path)
@@ -426,7 +441,9 @@ def test_alembic_backfills_was_top_for_existing_pinned_announcements(tmp_path: P
                 "JOIN messages ON messages.message_id = announcements.message_id"
             ).fetchall()
         )
-    assert rows == {"101": 1, "102": 0}
+    # Every previously pinned announcement keeps the marker, live or recalled;
+    # items that were never pinned (is_top = 0) stay unmarked.
+    assert rows == {"101": 1, "102": 0, "103": 1, "104": 0}
 
     # The backfilled marker is visible through the normal store interface.
     items, _ = svc.get_message_page("announcement", offset=0, max_count=10)
@@ -434,6 +451,13 @@ def test_alembic_backfills_was_top_for_existing_pinned_announcements(tmp_path: P
     assert by_id["101"]["was_top"] is True
     assert by_id["101"]["is_deleted"] is True
     assert by_id["102"]["was_top"] is False
+    # A live announcement that is still pinned gets the marker as well.
+    assert by_id["103"]["was_top"] is True
+    assert by_id["103"]["is_top"] is True
+    assert by_id["103"]["is_deleted"] is False
+    # A recalled announcement that was never pinned gets no marker.
+    assert by_id["104"]["was_top"] is False
+    assert by_id["104"]["is_deleted"] is True
 
 
 def test_malformed_legacy_messages_json_is_ignored_and_retained(tmp_path: Path, caplog):
@@ -1862,7 +1886,85 @@ def test_background_detail_fetch_marks_recalled_announcement(tmp_path: Path, mon
     assert stored["is_deleted"] is True
 
 
-def test_frontend_recalled_announcement_shows_was_top_marker_instead_of_active_pin():
+def _iter_top_level(js: str):
+    """Yield (index, char) for characters outside strings and bracket groups."""
+    depth = 0
+    quote = ""
+    for index, char in enumerate(js):
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in "\"'`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif depth == 0:
+            yield index, char
+
+
+def _wrapped_in_parens(js: str) -> bool:
+    """True when the outermost parentheses enclose the whole expression."""
+    if not (js.startswith("(") and js.endswith(")")):
+        return False
+    depth = 0
+    quote = ""
+    for index, char in enumerate(js):
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in "\"'`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth == 0 and index != len(js) - 1:
+                return False
+    return True
+
+
+def _js_ternary_to_python(js: str) -> str:
+    """Translate a JavaScript ternary expression into equivalent Python code."""
+    js = js.strip()
+    if _wrapped_in_parens(js):
+        return _js_ternary_to_python(js[1:-1])
+    operators = list(_iter_top_level(js))
+    question = next((index for index, char in operators if char == "?"), -1)
+    if question == -1:
+        return js  # Atom: item field or string literal.
+    # The matching colon is the first top-level colon not consumed by a
+    # nested ternary opened after this question mark.
+    nested = 0
+    colon = -1
+    for index, char in operators:
+        if index <= question:
+            continue
+        if char == "?":
+            nested += 1
+        elif char == ":":
+            if nested == 0:
+                colon = index
+                break
+            nested -= 1
+    if colon == -1:
+        raise ValueError(f"unbalanced JavaScript ternary: {js!r}")
+    condition = js[:question].strip()
+    true_branch = js[question + 1 : colon].strip()
+    false_branch = js[colon + 1 :].strip()
+    return (
+        f"({_js_ternary_to_python(true_branch)}"
+        f" if {_js_ternary_to_python(condition)}"
+        f" else {_js_ternary_to_python(false_branch)})"
+    )
+
+
+def test_frontend_pin_badge_renders_for_active_pinned_and_recalled_states():
+    import re
+
     index_path = (
         Path(__file__).resolve().parent.parent / "src" / "smartdaily_web" / "static" / "index.html"
     )
@@ -1871,12 +1973,58 @@ def test_frontend_recalled_announcement_shows_was_top_marker_instead_of_active_p
         "async function openAnnouncementDetail", 1
     )[0]
 
-    # Active announcements keep the regular pin badge.
-    assert "📌 置頂" in render_announcements
-    # Recalled announcements that were once pinned get the historical marker,
-    # and the marker reads the was_top field serialized by the backend.
-    assert "📌 曾被置頂" in render_announcements
-    assert "ann.was_top" in render_announcements
+    # Extract the real topBadge statement and evaluate its conditional
+    # rendering logic instead of matching loose substrings of the source.
+    collected = []
+    for line in render_announcements.split("const topBadge =", 1)[1].splitlines():
+        collected.append(line)
+        if line.rstrip().endswith(";"):
+            break
+    else:
+        raise AssertionError("renderAnnouncements has no terminated topBadge statement")
+    top_badge_js = " ".join(line.strip() for line in collected).rstrip(";")
+
+    literals: list[str] = []
+
+    def remember_template(match):
+        content = match.group(1)
+        assert "${" not in content, "topBadge template interpolates; extend the evaluator"
+        literals.append(content)
+        return f"__badge_literal_{len(literals) - 1}__"
+
+    badge_js = re.sub(r"ann\.(\w+)", lambda m: f'item["{m.group(1)}"]', top_badge_js)
+    badge_js = re.sub(r"`([^`]*)`", remember_template, badge_js)
+    # Translate the remaining JS operators and literals so a broken variant
+    # fails with a meaningful assertion instead of a syntax error.
+    badge_js = re.sub(r"\b(true|false)\b", lambda m: m.group(1).capitalize(), badge_js)
+    badge_js = re.sub(r"\bnull\b", "None", badge_js)
+    badge_js = re.sub(r"!(?!=)", "not ", badge_js)
+    badge_python = _js_ternary_to_python(badge_js)
+
+    def render_top_badge(is_deleted: bool, is_top: bool, was_top: bool) -> str:
+        item = {"is_deleted": is_deleted, "is_top": is_top, "was_top": was_top}
+        env = {"item": item}
+        env.update({f"__badge_literal_{i}__": text for i, text in enumerate(literals)})
+        # Evaluate the conditional logic extracted from index.html itself.
+        return eval(badge_python, {}, env)
+
+    # A recalled announcement that was once pinned shows the historical
+    # marker, never the active pin badge (the recalled branch wins even
+    # while is_top still lingers on the row).
+    recalled_pinned = render_top_badge(is_deleted=True, is_top=True, was_top=True)
+    assert "badge-top" in recalled_pinned
+    assert "曾被置頂" in recalled_pinned
+    assert "📌 置頂" not in recalled_pinned
+
+    # An active pinned announcement shows the regular pin badge.
+    active_pinned = render_top_badge(is_deleted=False, is_top=True, was_top=True)
+    assert "badge-top" in active_pinned
+    assert "📌 置頂" in active_pinned
+    assert "曾被置頂" not in active_pinned
+
+    # A recalled announcement that was never pinned renders no pin badge.
+    recalled_plain = render_top_badge(is_deleted=True, is_top=False, was_top=False)
+    assert recalled_plain == ""
 
 
 def test_frontend_ui_conventions_tabs_filters_infinite_scroll_and_emoji_spacing():
