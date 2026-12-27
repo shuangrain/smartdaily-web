@@ -188,9 +188,11 @@ class PushService:
             items = [self._reconstruct_display_item(m) for m in records]
 
             if msg_type == "announcement":
+                # Recalled announcements no longer hold a top slot; they sort
+                # by plain time (id) alongside the other non-pinned items.
                 items.sort(
                     key=lambda item: (
-                        bool(item.get("is_top")),
+                        bool(item.get("is_top")) and not item.get("is_deleted"),
                         _safe_int(item.get("id")) or 0,
                     ),
                     reverse=True,
@@ -715,48 +717,6 @@ class PushService:
 
             return list(reversed(new_non_baseline_events_newest_first))
 
-    def merge_with_deleted_items(
-        self,
-        msg_type: str,
-        live_items: list[dict[str, Any]],
-        is_first_page: bool = True,
-    ) -> list[dict[str, Any]]:
-        """
-        Read-only merge of live items (is_deleted=False) with recalled items
-        (is_deleted=True) stored in SQLite. Does not write during reads.
-        """
-        live_ids = {str(it.get("id", "")) for it in live_items if it.get("id")}
-        result_items = [dict(it, is_deleted=False) for it in live_items]
-
-        if not is_first_page:
-            return result_items
-
-        deleted_items = [
-            self._reconstruct_display_item(m)
-            for m in self.get_messages()
-            if m.get("type") == msg_type
-            and m.get("is_deleted") is True
-            and str(m.get("id", "")) not in live_ids
-        ]
-        if not deleted_items:
-            return result_items
-
-        combined = result_items + deleted_items
-        if msg_type == "announcement":
-            top_items = [i for i in combined if i.get("is_top")]
-            non_top_items = [i for i in combined if not i.get("is_top")]
-            non_top_items.sort(key=lambda x: _safe_int(x.get("id")) or 0, reverse=True)
-            return top_items + non_top_items
-
-        combined.sort(
-            key=lambda x: (
-                _parse_iso_ts(x.get("pushing_time")) or 0.0,
-                _safe_int(x.get("id")) or 0,
-            ),
-            reverse=True,
-        )
-        return combined
-
     def get_uncached_announcement_ids(self) -> list[str]:
         """Return announcement IDs whose attachments are not yet cached."""
         with self._store_lock:
@@ -900,6 +860,7 @@ class PushService:
                 "attachment_count": len(attachments),
                 "attachments_cached": bool(found.get("attachments_cached", False)),
                 "is_deleted": bool(found.get("is_deleted", False)),
+                "was_top": bool(disp.get("was_top", False)),
             }
 
     def get_announcement_reminder_fallback(self, announcement_id: str) -> dict[str, Any] | None:

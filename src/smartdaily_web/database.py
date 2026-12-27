@@ -389,6 +389,16 @@ class SQLiteStore:
             if typed_record is None:
                 typed_record = Announcement(message_id=row.message_id)
                 session.add(typed_record)
+            # was_top is a sticky historical fact ("has ever been pinned"): a
+            # live pinned announcement trivially satisfies it, so we OR the
+            # persisted value with incoming was_top and current is_top to keep
+            # later unpin/recall syncs from overwriting it. The frontend only
+            # renders the "曾被置頂" badge when is_deleted is true.
+            sticky_was_top = (
+                bool(item_fields.get("is_top"))
+                or bool(item_fields.get("was_top"))
+                or bool(typed_record.was_top)
+            )
             self._save_typed_record(
                 typed_record,
                 item_fields,
@@ -400,11 +410,14 @@ class SQLiteStore:
                     "start_date",
                     "end_date",
                     "is_top",
+                    "was_top",
                     "type_id",
                     "type_name",
                     "already_read",
                 ),
             )
+            if sticky_was_top:
+                typed_record.was_top = 1
             archive = session.get(AnnouncementArchive, row.message_id)
             if archive is None:
                 archive = AnnouncementArchive(message_id=row.message_id)
@@ -474,6 +487,7 @@ class SQLiteStore:
             "start_date": "",
             "end_date": "",
             "is_top": False,
+            "was_top": False,
             "type_name": "公告",
             "already_read": True,
             "pushing_time": "",
@@ -490,7 +504,7 @@ class SQLiteStore:
             value = item.get(column)
             if value is None:
                 value = defaults.get(column)
-            if column in {"is_top", "already_read", "has_read"}:
+            if column in {"is_top", "was_top", "already_read", "has_read"}:
                 value = int(bool(value))
             if column == "type_name":
                 value = str(value or "公告")
@@ -623,6 +637,7 @@ class SQLiteStore:
                 ("start_date", "start_date"),
                 ("end_date", "end_date"),
                 ("is_top", "is_top"),
+                ("was_top", "was_top"),
                 ("type_id", "type_id"),
                 ("type_name", "type_name"),
                 ("already_read", "already_read"),
@@ -644,7 +659,9 @@ class SQLiteStore:
             for output_key, column in fields_by_type[msg_type]:
                 value = getattr(typed_row, column)
                 item[output_key] = (
-                    bool(value) if column in {"is_top", "already_read", "has_read"} else value
+                    bool(value)
+                    if column in {"is_top", "was_top", "already_read", "has_read"}
+                    else value
                 )
         item["id"] = row.external_id
         item["is_deleted"] = bool(row.is_deleted)

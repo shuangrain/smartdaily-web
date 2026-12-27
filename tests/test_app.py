@@ -102,7 +102,7 @@ def test_startup_skips_legacy_messages_but_preserves_device_subscriptions(tmp_pa
     with sqlite3.connect(svc.database_file) as connection:
         assert connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004"
 
 
 def test_sqlite_baselines_legacy_device_without_delivery_history(tmp_path: Path):
@@ -302,7 +302,7 @@ def test_sqlalchemy_schema_migrations_log_and_run_idempotently(tmp_path: Path, c
     assert "Alembic schema migration complete" in caplog.text
 
     with sqlite3.connect(svc.database_file) as connection:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004"
 
     caplog.clear()
     PushService(data_dir=tmp_path)
@@ -383,7 +383,81 @@ def test_alembic_adopts_existing_sqlite_data_without_losing_subscriptions(tmp_pa
     assert "last_full_sync_at" not in svc.get_store_metadata()
     assert "Cleared last full sync time" in caplog.text
     with sqlite3.connect(database_file) as connection:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004"
+
+
+def test_alembic_backfills_was_top_for_existing_pinned_announcements(tmp_path: Path):
+    import sqlite3
+
+    from alembic import command
+    from alembic.config import Config
+
+    database_file = tmp_path / "smartdaily.sqlite3"
+    repo_root = Path(__file__).resolve().parent.parent
+    config = Config(str(repo_root / "alembic.ini"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{database_file}")
+    command.upgrade(config, "0003")
+
+    # A pre-upgrade database already holds every is_deleted/is_top combination:
+    # a recalled pinned announcement, an active plain one, an active pinned
+    # one, and a recalled plain one.
+    with sqlite3.connect(database_file) as connection:
+        connection.execute(
+            "INSERT INTO messages(type, external_id, discovered_at, sort_order, is_deleted) "
+            "VALUES ('announcement', '101', '2026-11-10T10:00:00Z', 0, 1)"
+        )
+        connection.execute(
+            "INSERT INTO messages(type, external_id, discovered_at, sort_order, is_deleted) "
+            "VALUES ('announcement', '102', '2026-11-10T10:01:00Z', 1, 0)"
+        )
+        connection.execute(
+            "INSERT INTO messages(type, external_id, discovered_at, sort_order, is_deleted) "
+            "VALUES ('announcement', '103', '2026-11-10T10:02:00Z', 2, 0)"
+        )
+        connection.execute(
+            "INSERT INTO messages(type, external_id, discovered_at, sort_order, is_deleted) "
+            "VALUES ('announcement', '104', '2026-11-10T10:03:00Z', 3, 1)"
+        )
+        connection.execute(
+            "INSERT INTO announcements(message_id, title, is_top) VALUES (1, '已回收置頂公告', 1)"
+        )
+        connection.execute(
+            "INSERT INTO announcements(message_id, title, is_top) VALUES (2, '普通公告', 0)"
+        )
+        connection.execute(
+            "INSERT INTO announcements(message_id, title, is_top) VALUES (3, '作用中置頂公告', 1)"
+        )
+        connection.execute(
+            "INSERT INTO announcements(message_id, title, is_top) VALUES (4, '已回收普通公告', 0)"
+        )
+
+    svc = PushService(data_dir=tmp_path)
+
+    with sqlite3.connect(database_file) as connection:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004"
+        rows = dict(
+            connection.execute(
+                "SELECT external_id, was_top FROM announcements "
+                "JOIN messages ON messages.message_id = announcements.message_id"
+            ).fetchall()
+        )
+    # Every previously pinned announcement keeps the marker, live or recalled;
+    # items that were never pinned (is_top = 0) stay unmarked.
+    assert rows == {"101": 1, "102": 0, "103": 1, "104": 0}
+
+    # The backfilled marker is visible through the normal store interface.
+    items, _ = svc.get_message_page("announcement", offset=0, max_count=10)
+    by_id = {item["id"]: item for item in items}
+    assert by_id["101"]["was_top"] is True
+    assert by_id["101"]["is_deleted"] is True
+    assert by_id["102"]["was_top"] is False
+    # A live announcement that is still pinned gets the marker as well.
+    assert by_id["103"]["was_top"] is True
+    assert by_id["103"]["is_top"] is True
+    assert by_id["103"]["is_deleted"] is False
+    # A recalled announcement that was never pinned gets no marker.
+    assert by_id["104"]["was_top"] is False
+    assert by_id["104"]["is_deleted"] is True
 
 
 def test_malformed_legacy_messages_json_is_ignored_and_retained(tmp_path: Path, caplog):
@@ -868,7 +942,7 @@ def test_sqlite_metadata_and_local_pagination(tmp_path: Path):
     assert saved["metadata"]["community_name"] == "測試社區"
 
 
-def test_recalled_message_is_deleted_and_merged_for_display(tmp_path: Path):
+def test_recalled_message_is_deleted_and_served_by_get_message_page(tmp_path: Path):
     svc = PushService(data_dir=tmp_path)
     svc.sync_messages(
         announcements=[
@@ -882,19 +956,16 @@ def test_recalled_message_is_deleted_and_merged_for_display(tmp_path: Path):
     assert len(msgs_initial) == 2
     assert all(m["is_deleted"] is False for m in msgs_initial)
 
-    # A full background sync marks announcement 101 as recalled; display merging is read-only.
+    # A full background sync marks announcement 101 as recalled; page reads are read-only.
     svc.sync_messages(
         announcements=[{"id": "100", "title": "正常公告", "content": "正常保留"}],
         full_sync=True,
     )
-    merged = svc.merge_with_deleted_items(
-        "announcement",
-        [{"id": "100", "title": "正常公告", "content": "正常保留"}],
-        is_first_page=True,
-    )
-    assert len(merged) == 2
-    recalled = next(i for i in merged if i["id"] == "101")
-    active = next(i for i in merged if i["id"] == "100")
+    items, total = svc.get_message_page("announcement", offset=0, max_count=10)
+    assert total == 2
+    assert len(items) == 2
+    recalled = next(i for i in items if i["id"] == "101")
+    active = next(i for i in items if i["id"] == "100")
     assert recalled["is_deleted"] is True
     assert recalled["title"] == "誤發的公告"
     assert active["is_deleted"] is False
@@ -935,6 +1006,122 @@ def test_recalled_message_is_deleted_and_merged_for_display(tmp_path: Path):
     assert detail_with_att["attachment_count"] == 1
     assert detail_with_att["attachments"][0]["url"] == f"/attachments/{stored_filename}"
     assert detail_with_att["attachments"][0]["filename"] == "notice.pdf"
+
+
+def test_recalled_pinned_announcement_does_not_hold_top_slot_and_sorts_by_time(tmp_path: Path):
+    svc = PushService(data_dir=tmp_path)
+    svc.sync_messages(
+        announcements=[
+            {"id": "6", "title": "新置頂公告", "is_top": True},
+            {"id": "5", "title": "普通公告 5"},
+            {"id": "4", "title": "舊置頂公告", "is_top": True},
+            {"id": "3", "title": "普通公告 3"},
+        ]
+    )
+    items, total = svc.get_message_page("announcement", offset=0, max_count=10)
+    assert [item["id"] for item in items] == ["6", "4", "5", "3"]
+
+    # A full sync recalls the older pinned announcement 4; it must lose its
+    # top slot and fall back to plain time (id) ordering among the rest.
+    svc.sync_messages(
+        announcements=[
+            {"id": "6", "title": "新置頂公告", "is_top": True},
+            {"id": "5", "title": "普通公告 5"},
+            {"id": "3", "title": "普通公告 3"},
+        ],
+        full_sync=True,
+    )
+    items, total = svc.get_message_page("announcement", offset=0, max_count=10)
+    assert total == 4
+    assert [item["id"] for item in items] == ["6", "5", "4", "3"]
+    recalled = next(item for item in items if item["id"] == "4")
+    assert recalled["is_deleted"] is True
+    # The still-active pinned announcement keeps the top slot.
+    assert items[0]["id"] == "6"
+    assert items[0]["is_top"] is True
+
+
+def test_recalled_pinned_announcement_records_was_top_marker(tmp_path: Path):
+    svc = PushService(data_dir=tmp_path)
+    svc.sync_messages(
+        announcements=[
+            {"id": "6", "title": "新置頂公告", "is_top": True},
+            {"id": "4", "title": "舊置頂公告", "is_top": True},
+            {"id": "3", "title": "普通公告 3"},
+        ]
+    )
+    svc.sync_messages(
+        announcements=[
+            {"id": "6", "title": "新置頂公告", "is_top": True},
+            {"id": "3", "title": "普通公告 3"},
+        ],
+        full_sync=True,
+    )
+
+    items, _ = svc.get_message_page("announcement", offset=0, max_count=10)
+    by_id = {item["id"]: item for item in items}
+    # The recalled announcement keeps the memory that it was once pinned.
+    assert by_id["4"]["was_top"] is True
+    assert by_id["4"]["is_deleted"] is True
+    # A never-pinned announcement has no such marker.
+    assert by_id["3"]["was_top"] is False
+    # An active pinned announcement also carries the historical marker.
+    assert by_id["6"]["is_top"] is True
+    assert by_id["6"]["was_top"] is True
+
+    # The marker survives a restart through SQLite.
+    restarted = PushService(data_dir=tmp_path)
+    items, _ = restarted.get_message_page("announcement", offset=0, max_count=10)
+    by_id = {item["id"]: item for item in items}
+    assert by_id["4"]["was_top"] is True
+    assert by_id["3"]["was_top"] is False
+
+    detail = restarted.get_stored_announcement_detail("4")
+    assert detail is not None
+    assert detail["was_top"] is True
+    assert detail["is_deleted"] is True
+
+
+def test_get_message_page_preserves_was_top_across_unpin_recall_and_pagination(tmp_path: Path):
+    svc = PushService(data_dir=tmp_path)
+    svc.sync_messages(
+        announcements=[
+            {"id": "6", "title": "新置頂公告", "is_top": True},
+            {"id": "5", "title": "普通公告 5"},
+            {"id": "4", "title": "舊置頂公告", "is_top": True},
+            {"id": "3", "title": "普通公告 3"},
+        ]
+    )
+    # Announcement 4 is first unpinned while still live, then recalled on full sync.
+    svc.sync_messages(
+        announcements=[
+            {"id": "6", "title": "新置頂公告", "is_top": True},
+            {"id": "5", "title": "普通公告 5"},
+            {"id": "4", "title": "舊置頂公告", "is_top": False},
+            {"id": "3", "title": "普通公告 3"},
+        ]
+    )
+    svc.sync_messages(
+        announcements=[
+            {"id": "6", "title": "新置頂公告", "is_top": True},
+            {"id": "5", "title": "普通公告 5"},
+            {"id": "3", "title": "普通公告 3"},
+        ],
+        full_sync=True,
+    )
+
+    first_page, total = svc.get_message_page("announcement", offset=0, max_count=2)
+    second_page, _ = svc.get_message_page("announcement", offset=2, max_count=2)
+
+    # Only the still-active pinned announcement leads page 1; the unpinned-then-recalled
+    # announcement joins the time-ordered body on page 2 and keeps its sticky was_top marker.
+    assert total == 4
+    assert [item["id"] for item in first_page] == ["6", "5"]
+    assert [item["id"] for item in second_page] == ["4", "3"]
+    recalled = second_page[0]
+    assert recalled["is_deleted"] is True
+    assert recalled["is_top"] is False
+    assert recalled["was_top"] is True
 
 
 def test_poll_once_trace_id_in_logs(tmp_path: Path, monkeypatch, caplog):
@@ -1232,9 +1419,10 @@ def test_reminder_iso_timestamp_pagination_cutoff_and_recall_detection(tmp_path:
     }
     assert len(next_page1) == 10
 
-    # Sync is performed by the background job; the display merge only reads stored state.
+    # Sync is performed by the background job; page reads only inspect stored state.
     svc.sync_messages(reminders=next_page1)
-    merged = svc.merge_with_deleted_items("reminder", next_page1, is_first_page=True)
+    first_page, total = svc.get_message_page("reminder", offset=0, max_count=10)
+    second_page, _ = svc.get_message_page("reminder", offset=10, max_count=10)
     by_id = {m["id"]: m for m in svc.get_messages()}
     # uuid-09 (10:09 >= cutoff 10:02) was recalled -> is_deleted=True
     assert by_id["uuid-09"]["is_deleted"] is True
@@ -1242,10 +1430,17 @@ def test_reminder_iso_timestamp_pagination_cutoff_and_recall_detection(tmp_path:
     assert by_id["uuid-01"]["is_deleted"] is False
     # uuid-10 preserved its enriched image files
     assert len(by_id["uuid-10"]["item"]["files"]) == 1
-    # Merged first-page result includes recalled uuid-09 sorted in chronological order
-    merged_ids = [m["id"] for m in merged]
-    assert "uuid-09" in merged_ids
-    assert "uuid-01" not in merged_ids
+    # First page includes recalled uuid-09 sorted chronologically; uuid-01 sits on page 2.
+    assert total == 12
+    first_page_ids = [m["id"] for m in first_page]
+    second_page_ids = [m["id"] for m in second_page]
+    assert first_page_ids[:4] == ["uuid-11", "uuid-10", "uuid-09", "uuid-08b"]
+    assert "uuid-01" not in first_page_ids
+    assert "uuid-01" in second_page_ids
+    recalled_item = next(m for m in first_page if m["id"] == "uuid-09")
+    assert recalled_item["is_deleted"] is True
+    page2_oldest = next(m for m in second_page if m["id"] == "uuid-01")
+    assert page2_oldest["is_deleted"] is False
 
 
 def test_partial_sync_with_short_page_keeps_older_reminders_active(tmp_path: Path):
@@ -1699,6 +1894,159 @@ def test_background_detail_fetch_marks_recalled_announcement(tmp_path: Path, mon
     assert result is None
     assert stored is not None
     assert stored["is_deleted"] is True
+
+
+def _iter_top_level(js: str):
+    """Yield (index, char) for characters outside strings and bracket groups."""
+    depth = 0
+    quote = ""
+    for index, char in enumerate(js):
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in "\"'`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif depth == 0:
+            yield index, char
+
+
+def _wrapped_in_parens(js: str) -> bool:
+    """True when the outermost parentheses enclose the whole expression."""
+    if not (js.startswith("(") and js.endswith(")")):
+        return False
+    depth = 0
+    quote = ""
+    for index, char in enumerate(js):
+        if quote:
+            if char == quote:
+                quote = ""
+            continue
+        if char in "\"'`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+            if depth == 0 and index != len(js) - 1:
+                return False
+    return True
+
+
+def _js_ternary_to_python(js: str) -> str:
+    """Translate a JavaScript ternary expression into equivalent Python code."""
+    js = js.strip()
+    if _wrapped_in_parens(js):
+        return _js_ternary_to_python(js[1:-1])
+    operators = list(_iter_top_level(js))
+    question = next((index for index, char in operators if char == "?"), -1)
+    if question == -1:
+        return js  # Atom: item field or string literal.
+    # The matching colon is the first top-level colon not consumed by a
+    # nested ternary opened after this question mark.
+    nested = 0
+    colon = -1
+    for index, char in operators:
+        if index <= question:
+            continue
+        if char == "?":
+            nested += 1
+        elif char == ":":
+            if nested == 0:
+                colon = index
+                break
+            nested -= 1
+    if colon == -1:
+        raise ValueError(f"unbalanced JavaScript ternary: {js!r}")
+    condition = js[:question].strip()
+    true_branch = js[question + 1 : colon].strip()
+    false_branch = js[colon + 1 :].strip()
+    return (
+        f"({_js_ternary_to_python(true_branch)}"
+        f" if {_js_ternary_to_python(condition)}"
+        f" else {_js_ternary_to_python(false_branch)})"
+    )
+
+
+def test_frontend_pin_badge_renders_for_active_pinned_and_recalled_states():
+    import re
+
+    index_path = (
+        Path(__file__).resolve().parent.parent / "src" / "smartdaily_web" / "static" / "index.html"
+    )
+    html_text = index_path.read_text(encoding="utf-8")
+    render_announcements = html_text.split("function renderAnnouncements(", 1)[1].split(
+        "async function openAnnouncementDetail", 1
+    )[0]
+
+    # Extract the real topBadge statement and evaluate its conditional
+    # rendering logic instead of matching loose substrings of the source.
+    collected = []
+    for line in render_announcements.split("const topBadge =", 1)[1].splitlines():
+        collected.append(line)
+        if line.rstrip().endswith(";"):
+            break
+    else:
+        raise AssertionError("renderAnnouncements has no terminated topBadge statement")
+    top_badge_js = " ".join(line.strip() for line in collected).rstrip(";")
+
+    literals: list[str] = []
+
+    def remember_template(match):
+        content = match.group(1)
+        assert "${" not in content, "topBadge template interpolates; extend the evaluator"
+        literals.append(content)
+        return f"__badge_literal_{len(literals) - 1}__"
+
+    badge_js = re.sub(r"ann\.(\w+)", lambda m: f'item["{m.group(1)}"]', top_badge_js)
+    badge_js = re.sub(r"`([^`]*)`", remember_template, badge_js)
+    # Translate the remaining JS operators and literals so a broken variant
+    # fails with a meaningful assertion instead of a syntax error.
+    badge_js = re.sub(r"\b(true|false)\b", lambda m: m.group(1).capitalize(), badge_js)
+    badge_js = re.sub(r"\bnull\b", "None", badge_js)
+    badge_js = re.sub(r"!(?!=)", "not ", badge_js)
+    badge_python = _js_ternary_to_python(badge_js)
+
+    def render_top_badge(is_deleted: bool, is_top: bool, was_top: bool) -> str:
+        item = {"is_deleted": is_deleted, "is_top": is_top, "was_top": was_top}
+        env = {"item": item}
+        env.update({f"__badge_literal_{i}__": text for i, text in enumerate(literals)})
+        # Evaluate the conditional logic extracted from index.html itself.
+        return eval(badge_python, {}, env)
+
+    # A recalled announcement that was once pinned shows the historical
+    # marker, never the active pin badge (the recalled branch wins even
+    # while is_top still lingers on the row).
+    recalled_pinned = render_top_badge(is_deleted=True, is_top=True, was_top=True)
+    assert "badge-top" in recalled_pinned
+    assert "曾被置頂" in recalled_pinned
+    assert "📌 置頂" not in recalled_pinned
+
+    # An active pinned announcement shows the regular pin badge.
+    active_pinned = render_top_badge(is_deleted=False, is_top=True, was_top=True)
+    assert "badge-top" in active_pinned
+    assert "📌 置頂" in active_pinned
+    assert "曾被置頂" not in active_pinned
+
+    # A recalled announcement that was never pinned renders no pin badge.
+    recalled_plain = render_top_badge(is_deleted=True, is_top=False, was_top=False)
+    assert recalled_plain == ""
+
+    # An active announcement that was previously pinned and later unpinned
+    # carries sticky was_top=True, but renders no pin badge while live.
+    live_unpinned = render_top_badge(is_deleted=False, is_top=False, was_top=True)
+    assert live_unpinned == ""
+
+    # An announcement that was unpinned before being recalled still renders
+    # the historical marker via sticky was_top=True.
+    recalled_unpinned = render_top_badge(is_deleted=True, is_top=False, was_top=True)
+    assert "badge-top" in recalled_unpinned
+    assert "📌 曾被置頂" in recalled_unpinned
+    assert "📌 置頂" not in recalled_unpinned
 
 
 def test_frontend_ui_conventions_tabs_filters_infinite_scroll_and_emoji_spacing():
