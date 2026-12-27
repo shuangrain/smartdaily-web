@@ -487,7 +487,6 @@ class PushService:
                 "create_date": msg.get("discovered_at", "")[:16].replace("T", " "),
                 "start_date": "",
                 "is_top": False,
-                "was_top": bool(msg.get("was_top", False)),
                 "type_name": "公告",
                 "is_deleted": is_deleted,
             }
