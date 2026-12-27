@@ -956,19 +956,16 @@ def test_recalled_message_is_deleted_and_merged_for_display(tmp_path: Path):
     assert len(msgs_initial) == 2
     assert all(m["is_deleted"] is False for m in msgs_initial)
 
-    # A full background sync marks announcement 101 as recalled; display merging is read-only.
+    # A full background sync marks announcement 101 as recalled; page reads are read-only.
     svc.sync_messages(
         announcements=[{"id": "100", "title": "正常公告", "content": "正常保留"}],
         full_sync=True,
     )
-    merged = svc.merge_with_deleted_items(
-        "announcement",
-        [{"id": "100", "title": "正常公告", "content": "正常保留"}],
-        is_first_page=True,
-    )
-    assert len(merged) == 2
-    recalled = next(i for i in merged if i["id"] == "101")
-    active = next(i for i in merged if i["id"] == "100")
+    items, total = svc.get_message_page("announcement", offset=0, max_count=10)
+    assert total == 2
+    assert len(items) == 2
+    recalled = next(i for i in items if i["id"] == "101")
+    active = next(i for i in items if i["id"] == "100")
     assert recalled["is_deleted"] is True
     assert recalled["title"] == "誤發的公告"
     assert active["is_deleted"] is False
@@ -1085,13 +1082,22 @@ def test_recalled_pinned_announcement_records_was_top_marker(tmp_path: Path):
     assert detail["is_deleted"] is True
 
 
-def test_merge_with_deleted_items_does_not_keep_recalled_pinned_top_group(tmp_path: Path):
+def test_get_message_page_preserves_was_top_across_unpin_recall_and_pagination(tmp_path: Path):
     svc = PushService(data_dir=tmp_path)
     svc.sync_messages(
         announcements=[
             {"id": "6", "title": "新置頂公告", "is_top": True},
             {"id": "5", "title": "普通公告 5"},
             {"id": "4", "title": "舊置頂公告", "is_top": True},
+            {"id": "3", "title": "普通公告 3"},
+        ]
+    )
+    # Announcement 4 is first unpinned while still live, then recalled on full sync.
+    svc.sync_messages(
+        announcements=[
+            {"id": "6", "title": "新置頂公告", "is_top": True},
+            {"id": "5", "title": "普通公告 5"},
+            {"id": "4", "title": "舊置頂公告", "is_top": False},
             {"id": "3", "title": "普通公告 3"},
         ]
     )
@@ -1104,21 +1110,17 @@ def test_merge_with_deleted_items_does_not_keep_recalled_pinned_top_group(tmp_pa
         full_sync=True,
     )
 
-    merged = svc.merge_with_deleted_items(
-        "announcement",
-        [
-            {"id": "6", "title": "新置頂公告", "is_top": True},
-            {"id": "5", "title": "普通公告 5"},
-            {"id": "3", "title": "普通公告 3"},
-        ],
-        is_first_page=True,
-    )
+    first_page, total = svc.get_message_page("announcement", offset=0, max_count=2)
+    second_page, _ = svc.get_message_page("announcement", offset=2, max_count=2)
 
-    # Only the still-active pinned announcement leads; the recalled one joins
-    # the time-ordered body and keeps its was_top marker.
-    assert [item["id"] for item in merged] == ["6", "5", "4", "3"]
-    recalled = next(item for item in merged if item["id"] == "4")
+    # Only the still-active pinned announcement leads page 1; the unpinned-then-recalled
+    # announcement joins the time-ordered body on page 2 and keeps its sticky was_top marker.
+    assert total == 4
+    assert [item["id"] for item in first_page] == ["6", "5"]
+    assert [item["id"] for item in second_page] == ["4", "3"]
+    recalled = second_page[0]
     assert recalled["is_deleted"] is True
+    assert recalled["is_top"] is False
     assert recalled["was_top"] is True
 
 
@@ -1417,9 +1419,10 @@ def test_reminder_iso_timestamp_pagination_cutoff_and_recall_detection(tmp_path:
     }
     assert len(next_page1) == 10
 
-    # Sync is performed by the background job; the display merge only reads stored state.
+    # Sync is performed by the background job; page reads only inspect stored state.
     svc.sync_messages(reminders=next_page1)
-    merged = svc.merge_with_deleted_items("reminder", next_page1, is_first_page=True)
+    first_page, total = svc.get_message_page("reminder", offset=0, max_count=10)
+    second_page, _ = svc.get_message_page("reminder", offset=10, max_count=10)
     by_id = {m["id"]: m for m in svc.get_messages()}
     # uuid-09 (10:09 >= cutoff 10:02) was recalled -> is_deleted=True
     assert by_id["uuid-09"]["is_deleted"] is True
@@ -1427,10 +1430,17 @@ def test_reminder_iso_timestamp_pagination_cutoff_and_recall_detection(tmp_path:
     assert by_id["uuid-01"]["is_deleted"] is False
     # uuid-10 preserved its enriched image files
     assert len(by_id["uuid-10"]["item"]["files"]) == 1
-    # Merged first-page result includes recalled uuid-09 sorted in chronological order
-    merged_ids = [m["id"] for m in merged]
-    assert "uuid-09" in merged_ids
-    assert "uuid-01" not in merged_ids
+    # First page includes recalled uuid-09 sorted chronologically; uuid-01 sits on page 2.
+    assert total == 12
+    first_page_ids = [m["id"] for m in first_page]
+    second_page_ids = [m["id"] for m in second_page]
+    assert first_page_ids[:4] == ["uuid-11", "uuid-10", "uuid-09", "uuid-08b"]
+    assert "uuid-01" not in first_page_ids
+    assert "uuid-01" in second_page_ids
+    recalled_item = next(m for m in first_page if m["id"] == "uuid-09")
+    assert recalled_item["is_deleted"] is True
+    page2_oldest = next(m for m in second_page if m["id"] == "uuid-01")
+    assert page2_oldest["is_deleted"] is False
 
 
 def test_partial_sync_with_short_page_keeps_older_reminders_active(tmp_path: Path):
