@@ -1,13 +1,13 @@
-# Record sticky `was_top` on announcements
+# 為公告記錄黏性的 `was_top` 標記
 
-SmartDaily's `is_top` flag reflects only an announcement's current live pin state, so subsequent syncs overwrite it when an announcement is unpinned before being recalled. We added a separate sticky `was_top` column on `announcements` updated via `old_was_top OR incoming_was_top OR current_is_top` so the historical fact ("has ever been pinned") survives unpinning and recall, while list ordering continues to pin only active items (`is_top AND NOT is_deleted`).
+SmartDaily 的 `is_top` 欄位只反映公告當下是否仍處於置頂狀態，因此若公告先取消置頂再被撤回，後續同步就會覆蓋 `is_top`。我們在 `announcements` 資料表新增獨立的黏性 `was_top` 欄位，寫入時以 `old_was_top OR incoming_was_top OR current_is_top` 更新，讓「曾經置頂」的歷史事實能在取消置頂與撤回後保留；同時列表排序仍只將存活且置頂的公告置頂（`is_top AND NOT is_deleted`）。
 
-## Considered Options
+## 考慮方案
 
-- **Reuse `is_top` alone for recalled badges**: Rejected because `is_top` is synced from upstream current state. Any announcement that transitions `pinned -> unpinned -> recalled` loses `is_top` on the unpin sync, making it impossible to distinguish from a never-pinned announcement once recalled.
-- **Set `was_top` only at recall time**: Rejected in favor of updating `was_top` eagerly via sticky OR with `current_is_top`. A live pinned announcement trivially satisfies "has ever been pinned," so recording it on every sync avoids special-casing recall transitions and keeps the write path monotonic.
+- **僅靠 `is_top` 決定已撤回公告的徽章**：未採用。`is_top` 直接同步自上游最新狀態，任何經歷「置頂 → 取消置頂 → 撤回」的公告在取消置頂那次同步就會失去 `is_top`，撤回後便無法與從未置頂的公告區分。
+- **僅在公告被撤回當下才寫入 `was_top`**：未採用，改以黏性 OR 包含 `current_is_top` 即時更新。存活中的置頂公告平凡地滿足「曾經置頂」，每次同步都單調更新可避免針對撤回轉換寫特例，並讓寫入路徑保持單純。
 
-## Consequences
+## 後果與影響
 
-- Live pinned announcements store `was_top = 1` alongside `is_top = 1`, and the announcement detail payload exposes `was_top` unconditionally; the frontend is responsible for showing the "曾被置頂" badge only when `is_deleted` is true (and the active pin badge when live and `is_top` is true).
-- **Migration `0004` backfill limit**: `UPDATE announcements SET was_top = 1 WHERE is_top = 1` can only backfill rows whose last stored state was pinned. Announcements that were pinned, unpinned, and recalled before `0004` ran have no prior pin history in SQLite and cannot be retroactively marked; this is an accepted, unavoidable limitation.
+- 存活中的置頂公告會同時保存 `is_top = 1` 與 `was_top = 1`，公告詳情 API 也會無條件回傳 `was_top`；前端負責僅在 `is_deleted` 為真時顯示「曾被置頂」徽章（存活且 `is_top` 為真時則顯示一般置頂徽章）。
+- **Migration `0004` 回填限制**：`UPDATE announcements SET was_top = 1 WHERE is_top = 1` 只能回填最後一次儲存狀態仍為置頂的資料列。在 `0004` 執行前已歷經「置頂 → 取消置頂 → 撤回」的公告，因舊 schema 未保存置頂歷史而無法追溯標記，此為已知且無可避免的限制。
