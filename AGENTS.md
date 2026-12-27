@@ -6,6 +6,7 @@
 - `smartdaily_client.py` handles SmartDaily requests and response normalization; `push_service.py` manages local records and Web Push delivery. `models.py` defines ORM tables, `database.py` provides persistence, and `migrations/versions/` contains Alembic schema changes.
 - `src/smartdaily_web/static/` contains the HTML, service worker, manifest, and icons.
 - `tests/test_app.py` contains the pytest suite. Runtime files such as the SQLite database, VAPID keys, and downloaded attachments belong under `data/`, not in source control. Existing device subscriptions are copied from old JSON files once; old message JSON is rebuilt by a successful full sync. Attachments use UUID filenames under `data/attachments/`, with their original names recorded in SQLite.
+- `docs/adr/` stores Architecture Decision Records (ADRs) for non-obvious design trade-offs.
 
 ## Build, Test, and Development Commands
 
