@@ -942,7 +942,7 @@ def test_sqlite_metadata_and_local_pagination(tmp_path: Path):
     assert saved["metadata"]["community_name"] == "測試社區"
 
 
-def test_recalled_message_is_deleted_and_merged_for_display(tmp_path: Path):
+def test_recalled_message_is_deleted_and_served_by_get_message_page(tmp_path: Path):
     svc = PushService(data_dir=tmp_path)
     svc.sync_messages(
         announcements=[
@@ -2035,6 +2035,18 @@ def test_frontend_pin_badge_renders_for_active_pinned_and_recalled_states():
     # A recalled announcement that was never pinned renders no pin badge.
     recalled_plain = render_top_badge(is_deleted=True, is_top=False, was_top=False)
     assert recalled_plain == ""
+
+    # An active announcement that was previously pinned and later unpinned
+    # carries sticky was_top=True, but renders no pin badge while live.
+    live_unpinned = render_top_badge(is_deleted=False, is_top=False, was_top=True)
+    assert live_unpinned == ""
+
+    # An announcement that was unpinned before being recalled still renders
+    # the historical marker via sticky was_top=True.
+    recalled_unpinned = render_top_badge(is_deleted=True, is_top=False, was_top=True)
+    assert "badge-top" in recalled_unpinned
+    assert "📌 曾被置頂" in recalled_unpinned
+    assert "📌 置頂" not in recalled_unpinned
 
 
 def test_frontend_ui_conventions_tabs_filters_infinite_scroll_and_emoji_spacing():

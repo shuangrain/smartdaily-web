@@ -23,8 +23,10 @@ def upgrade() -> None:
         batch_op.add_column(
             sa.Column("was_top", sa.Integer(), server_default=sa.text("0"), nullable=False)
         )
-    # Recalled announcements keep their last known is_top value, so every
-    # previously pinned announcement (recalled or not) gets the marker.
+    # Backfill rows whose last stored state was pinned (is_top = 1).
+    # Announcements that were unpinned before recall prior to migration 0004
+    # have no pin history in SQLite and cannot be retroactively marked
+    # (see docs/adr/0001-announcement-was-top-sticky-flag.md).
     op.execute("UPDATE announcements SET was_top = 1 WHERE is_top = 1")
 
 
