@@ -389,8 +389,11 @@ class SQLiteStore:
             if typed_record is None:
                 typed_record = Announcement(message_id=row.message_id)
                 session.add(typed_record)
-            # was_top is a sticky historical marker: once an announcement has
-            # been pinned it stays marked, even after the community recalls it.
+            # was_top is a sticky historical fact ("has ever been pinned"): a
+            # live pinned announcement trivially satisfies it, so we OR the
+            # persisted value with incoming was_top and current is_top to keep
+            # later unpin/recall syncs from overwriting it. The frontend only
+            # renders the "曾被置頂" badge when is_deleted is true.
             sticky_was_top = (
                 bool(item_fields.get("is_top"))
                 or bool(item_fields.get("was_top"))
